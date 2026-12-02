@@ -41,6 +41,17 @@ class Settings(BaseSettings):
     parser_perf_target_seconds: float = 1.5
     parser_perf_target_csv_rows: int = 50_000
 
+    # --- observability -------------------------------------------------------
+    log_dir: str = "logs"
+    log_level: str = "INFO"
+    log_max_bytes: int = 10_485_760  # 10 MB
+    log_backup_count: int = 5
+    langsmith_tracing: bool = False
+    langsmith_endpoint: str = "https://eu.api.smith.langchain.com"
+    langsmith_api_key: str | None = None
+    langsmith_agent_id: str | None = None
+    langsmith_agent_environment: str = "development"
+
     model_config = SettingsConfigDict(
         env_file=_env_file(),
         env_file_encoding="utf-8",

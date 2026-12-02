@@ -1,18 +1,20 @@
-"""Alert parser for multiline key/value alerts and bullet lists.
+"""
+Alert parser for multiline key/value alerts and bullet lists.
 
-A block ends at a blank line::
+Blank lines are ignored. A new alert block begins when a line starts with
+``Alert:`` or ``Alert Name:``.
+
+Example::
 
     Alert: Payment latency high
     severity: critical
     service: checkout-api
-    environment: production
+
     start: 2026-11-03T09:10:00Z
     observed: 1200ms
     threshold: 500ms
-    region: us-east-1
-    impact: checkout failures
-    status: firing
-    - p99 above threshold for 10 minutes
+
+    - p99 above threshold
     - customer reports timeouts
 """
 

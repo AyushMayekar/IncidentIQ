@@ -21,6 +21,7 @@ htmlcov/
 venv/
 env/
 dump/
+/logs/
 
 # Environment variables and secrets
 .env

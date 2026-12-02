@@ -20,11 +20,13 @@ import logging
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from uuid import UUID, uuid4
+from contextlib import nullcontext
 
 from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.orm import Session
 
 from incidentiq.config import Settings, get_settings
+from incidentiq.observability.tracing import LangSmithTracer
 from incidentiq.models import (
     EvidenceJob,
     EvidenceSource,
@@ -145,6 +147,18 @@ def _stage(
         evidence.parse_status = status
     db.commit()
     db.refresh(job)
+    logger.info(
+        "evidence processing stage changed",
+        extra={
+            "event": f"processing_stage_{status}",
+            "job_id": str(job.id),
+            "incident_id": str(job.incident_id),
+            "evidence_id": str(job.evidence_id),
+            "evidence_type": job.evidence_type,
+            "attempt": job.attempts,
+            "outcome": "in_progress",
+        },
+    )
 
 
 def _record_count(db: Session, evidence_id: UUID) -> int:
@@ -246,15 +260,17 @@ def _fail(
         evidence.parse_status = "failed"
     db.commit()
     logger.warning(
-        "evidence processing failed",
-        extra={
-            "evidence_id": str(job.evidence_id),
-            "incident_id": str(job.incident_id),
-            "evidence_type": job.evidence_type,
-            "attempt": job.attempts,
-            "error_code": code,
-        },
-    )
+    "evidence processing failed",
+    extra={
+        "event": "evidence_processing_failed",
+        "job_id": str(job.id),
+        "incident_id": str(job.incident_id),
+        "evidence_id": str(job.evidence_id),
+        "evidence_type": job.evidence_type,
+        "attempt": job.attempts,
+        "outcome": "failure",
+    },
+)
 
 
 def _can_skip(
@@ -276,7 +292,14 @@ def _can_skip(
     )
 
 
-def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None:
+def run_job(
+        db: Session, 
+        job_id: UUID, 
+        settings: Settings | None = None,
+        *,
+        tracer: LangSmithTracer | None = None,
+        propagate_errors: bool = False,
+        ) -> None:
     """Process one claimed job. Safe to call again; work is idempotent."""
     settings = settings or get_settings()
     job = db.get(EvidenceJob, job_id)
@@ -286,6 +309,8 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
     evidence = db.get(EvidenceSource, job.evidence_id)
     if evidence is None:
         _fail(db, job_id, "evidence_missing", "The evidence file no longer exists.")
+        if propagate_errors:
+            raise RuntimeError("Evidence source missing.")
         return
 
     started = perf_counter()
@@ -293,7 +318,21 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
         parser = require_parser(job.evidence_type)
 
         _stage(db, job, evidence, "extracting")
-        text = evidence.raw_content or ""
+        extraction_span = (
+            tracer.operation(
+                name="extract_evidence",
+                inputs={
+                    "evidence_id": str(evidence.id),
+                    "evidence_type": job.evidence_type,
+                },
+                suppress_exception_details=True,
+            )
+            if tracer is not None
+            else nullcontext()
+        )
+
+        with extraction_span:
+            text = evidence.raw_content or ""
         if not text.strip():
             _finish(
                 db,
@@ -306,7 +345,14 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
             )
             logger.info(
                 "evidence processing skipped empty content",
-                extra={"evidence_id": str(evidence.id)},
+                extra={
+                    "event": "evidence_processing_empty",
+                    "job_id": str(job.id),
+                    "incident_id": str(job.incident_id),
+                    "evidence_id": str(evidence.id),
+                    "record_count": 0,
+                    "outcome": "skipped",
+                },
             )
             return
 
@@ -321,15 +367,37 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
             logger.info(
                 "evidence processing skipped unchanged result",
                 extra={
+                    "event": "evidence_processing_unchanged",
+                    "job_id": str(job.id),
+                    "incident_id": str(job.incident_id),
                     "evidence_id": str(evidence.id),
-                    "records": job.records_parsed,
+                    "record_count": job.records_parsed,
                     "duration_ms": duration_ms,
+                    "outcome": "skipped",
                 },
             )
             return
 
         _stage(db, job, evidence, "parsing")
-        result = parser.parse(text, evidence.source_name)
+        parse_span = (
+            tracer.operation(
+                name="parse_evidence",
+                inputs={
+                    "evidence_id": str(evidence.id),
+                    "evidence_type": job.evidence_type,
+                },
+                suppress_exception_details=True,
+                metadata={
+                    "parser_name": parser.name,
+                    "parser_version": parser.version,
+                },
+            )
+            if tracer is not None
+            else nullcontext()
+        )
+
+        with parse_span:
+            result = parser.parse(text, evidence.source_name)
         records = result.records
 
         if len(records) > settings.parser_max_records:
@@ -337,40 +405,59 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
             logger.warning(
                 "parser record cap reached",
                 extra={
+                    "event": "parser_record_cap_reached",
+                    "job_id": str(job.id),
                     "evidence_id": str(evidence.id),
-                    "cap": settings.parser_max_records,
+                    "record_count": len(records),
+                    "outcome": "limited",
                 },
             )
 
         _stage(db, job, evidence, "normalizing")
         duration_ms = int((perf_counter() - started) * 1000)
-        _finish(
-            db,
-            job,
-            evidence,
-            records=records,
-            duration_ms=duration_ms,
-            parser_version=parser.version,
-            batch_size=settings.parser_batch_size,
+        persistence_span = (
+            tracer.operation(
+                name="persist_parsed_records",
+                inputs={
+                    "evidence_id": str(evidence.id),
+                    "record_count": len(records),
+                },
+                suppress_exception_details=True,
+                metadata={
+                    "parser_name": parser.name,
+                    "parser_version": parser.version,
+                },
+            )
+            if tracer is not None
+            else nullcontext()
         )
+
+        with persistence_span:
+            _finish(
+                db,
+                job,
+                evidence,
+                records=records,
+                duration_ms=duration_ms,
+                parser_version=parser.version,
+                batch_size=settings.parser_batch_size,
+            )
 
         logger.info(
             "evidence processed",
             extra={
-                "evidence_id": str(evidence.id),
+                "event": "evidence_processed",
+                "job_id": str(job.id),
                 "incident_id": str(evidence.incident_id),
+                "evidence_id": str(evidence.id),
                 "evidence_type": job.evidence_type,
-                "bytes": evidence.byte_size,
-                "records": len(records),
+                "parser_name": parser.name,
+                "parser_version": parser.version,
+                "record_count": len(records),
                 "duration_ms": duration_ms,
-                "records_per_second": round(
-                    len(records) / (duration_ms / 1000), 2
-                )
-                if duration_ms > 0
-                else None,
-                "parser_warnings": len(result.warnings),
-                "executor": settings.parser_executor,
+                "warning_count": len(result.warnings),
                 "attempt": job.attempts,
+                "outcome": "success",
             },
         )
     except KeyError:
@@ -381,11 +468,18 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
             "unsupported_type",
             "No parser is available for this evidence type.",
         )
+        if propagate_errors:
+            raise
     except Exception:  # noqa: BLE001 - isolate one file's failure from the batch
         db.rollback()
         logger.exception(
             "unexpected evidence processing error",
-            extra={"evidence_id": str(job.evidence_id), "job_id": str(job_id)},
+            extra={
+                "event": "evidence_processing_unexpected_error",
+                "job_id": str(job_id),
+                "evidence_id": str(job.evidence_id),
+                "outcome": "failure",
+            },
         )
         _fail(
             db,
@@ -393,6 +487,8 @@ def run_job(db: Session, job_id: UUID, settings: Settings | None = None) -> None
             "processing_error",
             "Evidence could not be processed. Retry the file or check its contents.",
         )
+        if propagate_errors:
+            raise
 
 
 def recover_stale_jobs(
@@ -426,10 +522,30 @@ def recover_stale_jobs(
                 evidence.parse_status = "failed"
             logger.warning(
                 "stale job exhausted retries",
-                extra={"job_id": str(job.id), "attempts": job.attempts},
+                extra={
+                    "event": "stale_job_exhausted_retries",
+                    "job_id": str(job.id),
+                    "incident_id": str(job.incident_id),
+                    "evidence_id": str(job.evidence_id),
+                    "evidence_type": job.evidence_type,
+                    "attempt": job.attempts,
+                    "outcome": "failure",
+                },
             )
         else:
             job.status = "queued"
+            logger.warning(
+                "stale job requeued",
+                extra={
+                    "event": "stale_job_requeued",
+                    "job_id": str(job.id),
+                    "incident_id": str(job.incident_id),
+                    "evidence_id": str(job.evidence_id),
+                    "evidence_type": job.evidence_type,
+                    "attempt": job.attempts,
+                    "outcome": "requeued",
+                },
+            )
             job.claimed_at = None
             job.heartbeat_at = None
             if evidence is not None:

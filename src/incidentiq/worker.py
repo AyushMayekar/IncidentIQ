@@ -21,8 +21,15 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
+from incidentiq.observability.context import (
+    bind_context,
+    submit_with_context,
+)
+from incidentiq.observability.logging import setup_logging
+from incidentiq.observability.tracing import LangSmithTracer
 from incidentiq.config import Settings, get_settings
 from incidentiq.database import SessionLocal
+from incidentiq.models import EvidenceJob
 from incidentiq.services import (
     acquire_lease,
     claim_jobs,
@@ -35,19 +42,63 @@ from incidentiq.services import (
 logger = logging.getLogger("incidentiq.worker")
 
 
-def _process(job_id: UUID, settings: Settings) -> None:
+def _process(job_id: UUID, settings: Settings, tracer: LangSmithTracer) -> None:
     """Each job gets its own session; one failure cannot poison the batch."""
     with SessionLocal() as db:
-        try:
-            run_job(db, job_id, settings)
-        except Exception:  # noqa: BLE001 - the service records safe failures
-            db.rollback()
-            logger.exception("worker job crashed", extra={"job_id": str(job_id)})
+        job = db.get(EvidenceJob, job_id)
 
+        if job is None or job.status != "validating":
+            return
+
+        with bind_context(
+            job_id=str(job.id),
+            incident_id=str(job.incident_id),
+            evidence_id=str(job.evidence_id),
+        ):
+            try:
+                with tracer.operation(
+                    name="process_evidence_job",
+                    inputs={
+                        "job_id": str(job.id),
+                        "incident_id": str(job.incident_id),
+                        "evidence_id": str(job.evidence_id),
+                        "evidence_type": job.evidence_type,
+                    },
+                    metadata={
+                        "attempt": job.attempts,
+                        "evidence_type": job.evidence_type,
+                    },
+                ):
+                    run_job(
+                        db, 
+                        job_id, 
+                        settings, 
+                        tracer=tracer, 
+                        propagate_errors=True,
+                        )
+            except Exception:  # noqa: BLE001 - the service records safe failures
+                db.rollback()
+                logger.exception(
+                                    "worker job crashed",
+                                    extra={
+                                        "event": "worker_job_crashed",
+                                        "job_id": str(job_id),
+                                        "incident_id": str(job.incident_id),
+                                        "evidence_id": str(job.evidence_id),
+                                        "attempt": job.attempts,
+                                        "outcome": "failure",
+                                    },
+                                )
 
 def _install_signal_handlers(stop: threading.Event) -> None:
     def handler(signum: int, _frame: object) -> None:
-        logger.info("shutdown requested", extra={"signal": signum})
+        logger.info(
+            "shutdown requested",
+            extra={
+                "event": "worker_shutdown_requested",
+                "outcome": "in_progress",
+            },
+        )
         stop.set()
 
     signal.signal(signal.SIGINT, handler)
@@ -68,7 +119,13 @@ def _start_lease_heartbeat(
         while not stop.wait(max(1, settings.worker_lease_renew_seconds)):
             with SessionLocal() as db:
                 if not renew_lease(db, owner, settings):
-                    logger.error("lost the worker lease; stopping")
+                    logger.error(
+                        "lost the worker lease; stopping",
+                        extra={
+                            "event": "worker_lease_lost",
+                            "outcome": "failure",
+                        },
+                    )
                     stop.set()
                     return
 
@@ -80,28 +137,35 @@ def _start_lease_heartbeat(
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
     settings = get_settings()
+    setup_logging(
+        service="worker",
+        log_dir=settings.log_dir,
+        level=settings.log_level,
+        max_bytes=settings.log_max_bytes,
+        backup_count=settings.log_backup_count,
+    )
+
+    tracer = LangSmithTracer(settings)
+
     owner = f"{socket.gethostname()}:{os.getpid()}"
 
     logger.info(
-        "starting IncidentIQ worker (single process; lease-enforced)",
+        "starting IncidentIQ worker",
         extra={
-            "owner": owner,
-            "executor": settings.parser_executor,
-            "max_files_global": settings.worker_max_files_global,
-            "max_files_per_type": settings.worker_max_files_per_type,
+            "event": "worker_started",
+            "outcome": "success",
         },
     )
 
     with SessionLocal() as db:
         if not acquire_lease(db, owner, settings):
             logger.error(
-                "another worker already holds the lease; exiting. "
-                "Only one worker process is supported by this implementation."
+                "another worker already holds the lease; exiting",
+                extra={
+                    "event": "worker_lease_unavailable",
+                    "outcome": "failure",
+                },
             )
             return 1
 
@@ -120,11 +184,23 @@ def main() -> int:
         while not stop.is_set():
             with SessionLocal() as db:
                 if not renew_lease(db, owner, settings):
-                    logger.error("lost the worker lease; exiting")
+                    logger.error(
+                        "lost the worker lease; exiting",
+                        extra={
+                            "event": "worker_lease_lost",
+                            "outcome": "failure",
+                        },
+                    )
                     return 1
                 recovered = recover_stale_jobs(db, settings)
                 if recovered:
-                    logger.info("recovered stale jobs", extra={"count": len(recovered)})
+                    logger.warning(
+                        "stale jobs recovered",
+                        extra={
+                            "event": "stale_jobs_recovered",
+                            "outcome": "success",
+                        },
+                    )
                 job_ids = claim_jobs(db, settings)
 
             if not job_ids:
@@ -132,18 +208,40 @@ def main() -> int:
                 continue
 
             if executor is not None:
-                futures = [executor.submit(_process, job_id, settings) for job_id in job_ids]
+                futures = []
+
+                for job_id in job_ids:
+                    # Carry the job ID into the worker thread.
+                    with bind_context(job_id=str(job_id)):
+                        future = submit_with_context(
+                            executor,
+                            _process,
+                            job_id,
+                            settings,
+                            tracer,
+                        )
+                        futures.append(future)
+
                 for future in futures:
                     future.result()
+
             else:
                 for job_id in job_ids:
-                    _process(job_id, settings)
+                    _process(job_id, settings, tracer)
     finally:
         if executor is not None:
             executor.shutdown(wait=True)
         with SessionLocal() as db:
             release_lease(db, owner)
-        logger.info("worker stopped", extra={"owner": owner})
+            logger.info(
+            "worker stopped",
+            extra={
+                "event": "worker_stopped",
+                "outcome": "success",
+            },
+        )
+        if tracer.client is not None:
+            tracer.client.flush()
 
     return 0
 

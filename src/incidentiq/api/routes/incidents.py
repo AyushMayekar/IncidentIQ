@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from incidentiq.api.dependencies import get_db
 from incidentiq.models import Incident
+from incidentiq.observability.context import bind_context
 from incidentiq.schemas.incidents import IncidentCreate, IncidentListRead, IncidentRead, IncidentUpdate
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
@@ -43,32 +44,35 @@ def create_incident(payload: IncidentCreate, db: Session = Depends(get_db)) -> I
 
 @router.get("/{incident_id}", response_model=IncidentRead)
 def get_incident(incident_id: UUID, db: Session = Depends(get_db)) -> Incident:
-    incident = db.get(Incident, incident_id)
-    if incident is None:
-        raise HTTPException(status_code=404, detail="Incident not found.")
-    return incident
+    with bind_context(incident_id=str(incident_id)):
+        incident = db.get(Incident, incident_id)
+        if incident is None:
+            raise HTTPException(status_code=404, detail="Incident not found.")
+        return incident
 
 
 @router.patch("/{incident_id}", response_model=IncidentRead)
 def update_incident(
     incident_id: UUID, payload: IncidentUpdate, db: Session = Depends(get_db)
 ) -> Incident:
-    incident = db.get(Incident, incident_id)
-    if incident is None:
-        raise HTTPException(status_code=404, detail="Incident not found.")
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(incident, field, value)
-    incident.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(incident)
-    return incident
+    with bind_context(incident_id=str(incident_id)):
+        incident = db.get(Incident, incident_id)
+        if incident is None:
+            raise HTTPException(status_code=404, detail="Incident not found.")
+        for field, value in payload.model_dump(exclude_unset=True).items():
+            setattr(incident, field, value)
+        incident.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(incident)
+        return incident
 
 
 @router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_incident(incident_id: UUID, db: Session = Depends(get_db)) -> Response:
-    incident = db.get(Incident, incident_id)
-    if incident is None:
-        raise HTTPException(status_code=404, detail="Incident not found.")
-    db.delete(incident)
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    with bind_context(incident_id=str(incident_id)):
+        incident = db.get(Incident, incident_id)
+        if incident is None:
+            raise HTTPException(status_code=404, detail="Incident not found.")
+        db.delete(incident)
+        db.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)

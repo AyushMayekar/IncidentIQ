@@ -1,8 +1,9 @@
-import hashlib
+import hashlib, logging
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Annotated
 from uuid import UUID
+from incidentiq.observability.context import bind_context
 
 from fastapi import (
     APIRouter,
@@ -10,6 +11,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     Response,
     UploadFile,
     status,
@@ -20,6 +22,7 @@ from sqlalchemy.orm import Session, defer
 
 from incidentiq.api.dependencies import get_db
 from incidentiq.models import EvidenceJob, EvidenceSource, Incident
+from incidentiq.observability.context import bind_context
 from incidentiq.schemas.evidence import EvidenceRead, EvidenceType
 from incidentiq.services.evidence_processing import (
     ACTIVE_STATUSES,
@@ -27,6 +30,7 @@ from incidentiq.services.evidence_processing import (
     retry_job,
 )
 
+logger = logging.getLogger("incidentiq.api.evidence")
 router = APIRouter(prefix="/incidents/{incident_id}/evidence", tags=["evidence"])
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MiB
@@ -152,89 +156,122 @@ def to_read(evidence: EvidenceSource, job: EvidenceJob | None) -> EvidenceRead:
 @router.post("", response_model=EvidenceRead, status_code=status.HTTP_201_CREATED)
 async def upload_evidence(
     incident_id: UUID,
+    request: Request,
     file: Annotated[UploadFile, File()],
     evidence_type: Annotated[EvidenceType, Form()],
     db: Session = Depends(get_db),
 ) -> EvidenceRead:
-    _require_incident(db, incident_id)
+    tracer = request.app.state.tracer
+    with bind_context(incident_id=str(incident_id)):
+        with tracer.operation(
+            name="upload_evidence",
+            inputs={
+                "request_method": "POST",
+                "request_path": f"/api/v1/incidents/{incident_id}/evidence",
+                "incident_id": str(incident_id),
+                "evidence_type": evidence_type,
+            },
+            suppress_exception_details=True,
+        ):
+            _require_incident(db, incident_id)
 
-    source_name = sanitize_filename(file.filename)
-    _validate_extension(source_name)
+            source_name = sanitize_filename(file.filename)
+            _validate_extension(source_name)
 
-    data = await _read_bounded(file)
-    text = _decode_text(data)
-    content_hash = hashlib.sha256(data).hexdigest()  # hash of the original bytes
+            data = await _read_bounded(file)
+            text = _decode_text(data)
+            content_hash = hashlib.sha256(data).hexdigest()  # hash of the original bytes
 
-    if _duplicate_exists(db, incident_id, content_hash):
-        raise _duplicate()
+            if _duplicate_exists(db, incident_id, content_hash):
+                raise _duplicate()
 
-    evidence = EvidenceSource(
-        incident_id=incident_id,
-        source_name=source_name,
-        evidence_type=evidence_type,
-        content_type=STORED_CONTENT_TYPE,
-        raw_content=text,
-        content_hash=content_hash,
-        byte_size=len(data),
-        parse_status="queued",
-        created_at=datetime.now(timezone.utc),
-    )
-    db.add(evidence)
-    try:
-        db.flush()  # assign the evidence id before wiring the job
-        job = enqueue_job(db, evidence)
-        db.commit()  # evidence + job are committed atomically
-    except IntegrityError:
-        # Always leave the session usable, then work out what actually failed.
-        db.rollback()
-        if db.get(Incident, incident_id) is None:
-            raise _incident_not_found() from None
-        if _duplicate_exists(db, incident_id, content_hash):
-            raise _duplicate() from None
-        raise
-    db.refresh(evidence)
-    db.refresh(job)
-    return to_read(evidence, job)
+            evidence = EvidenceSource(
+                incident_id=incident_id,
+                source_name=source_name,
+                evidence_type=evidence_type,
+                content_type=STORED_CONTENT_TYPE,
+                raw_content=text,
+                content_hash=content_hash,
+                byte_size=len(data),
+                parse_status="queued",
+                created_at=datetime.now(timezone.utc),
+            )
+            db.add(evidence)
+            try:
+                db.flush()  # assign the evidence id before wiring the job
+                job = enqueue_job(db, evidence)
+                db.commit()  # evidence + job are committed atomically
+            except IntegrityError:
+                # Always leave the session usable, then work out what actually failed.
+                db.rollback()
+                if db.get(Incident, incident_id) is None:
+                    raise _incident_not_found() from None
+                if _duplicate_exists(db, incident_id, content_hash):
+                    raise _duplicate() from None
+                raise
+            db.refresh(evidence)
+            db.refresh(job)
+            with bind_context(
+                evidence_id=str(evidence.id),
+                job_id=str(job.id),
+            ):
+                logger.info(
+                    "evidence uploaded",
+                    extra={
+                        "event": "evidence_uploaded",
+                        "incident_id": str(incident_id),
+                        "evidence_id": str(evidence.id),
+                        "job_id": str(job.id),
+                        "evidence_type": evidence_type,
+                        "outcome": "success",
+                    },
+                )
+            return to_read(evidence, job)
 
 
 @router.get("", response_model=list[EvidenceRead])
 def list_evidence(
     incident_id: UUID, db: Session = Depends(get_db)
 ) -> list[EvidenceRead]:
-    _require_incident(db, incident_id)
-    statement = (
-        select(EvidenceSource, EvidenceJob)
-        .outerjoin(EvidenceJob, EvidenceJob.evidence_id == EvidenceSource.id)
-        .options(defer(EvidenceSource.raw_content))  # never load large bodies for lists
-        .where(EvidenceSource.incident_id == incident_id)
-        .order_by(EvidenceSource.created_at.desc(), EvidenceSource.id.desc())
-    )
-    return [to_read(evidence, job) for evidence, job in db.execute(statement).all()]
+    with bind_context(incident_id=str(incident_id)):
+        _require_incident(db, incident_id)
+        statement = (
+            select(EvidenceSource, EvidenceJob)
+            .outerjoin(EvidenceJob, EvidenceJob.evidence_id == EvidenceSource.id)
+            .options(defer(EvidenceSource.raw_content))  # never load large bodies for lists
+            .where(EvidenceSource.incident_id == incident_id)
+            .order_by(EvidenceSource.created_at.desc(), EvidenceSource.id.desc())
+        )
+        return [to_read(evidence, job) for evidence, job in db.execute(statement).all()]
 
 
 @router.get("/{evidence_id}/content")
 def get_evidence_content(
     incident_id: UUID, evidence_id: UUID, db: Session = Depends(get_db)
 ) -> Response:
-    _require_incident(db, incident_id)
-    evidence = db.scalar(
-        select(EvidenceSource).where(
-            EvidenceSource.id == evidence_id,
-            EvidenceSource.incident_id == incident_id,
+    with bind_context(incident_id=str(incident_id), evidence_id=str(evidence_id)):
+        _require_incident(db, incident_id)
+        evidence = db.scalar(
+            select(EvidenceSource).where(
+                EvidenceSource.id == evidence_id,
+                EvidenceSource.incident_id == incident_id,
+            )
         )
-    )
-    if evidence is None:
-        raise _evidence_not_found()
-    return Response(
-        content=evidence.raw_content,
-        media_type="text/plain; charset=utf-8",
-        headers={"X-Content-Type-Options": "nosniff"},
-    )
+        if evidence is None:
+            raise _evidence_not_found()
+        return Response(
+            content=evidence.raw_content,
+            media_type="text/plain; charset=utf-8",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
 
 @router.delete("/{evidence_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_evidence(
-    incident_id: UUID, evidence_id: UUID, db: Session = Depends(get_db)
+    incident_id: UUID,
+    evidence_id: UUID,
+    request: Request,
+    db: Session = Depends(get_db),
 ) -> Response:
     """Delete evidence, its job and parsed records atomically.
 
@@ -243,45 +280,66 @@ def delete_evidence(
     under the lock and answers 409) or skips the row. There is no window in
     which parsed data can be deleted while a parse is running.
     """
-    _require_incident(db, incident_id)
+    tracer = request.app.state.tracer
+    with bind_context(incident_id=str(incident_id), evidence_id=str(evidence_id)):
+        with tracer.operation(
+            name="delete_evidence",
+            inputs={
+                "request_method": "DELETE",
+                "request_path": f"/api/v1/incidents/{incident_id}/evidence/{evidence_id}",
+                "incident_id": str(incident_id),
+                "evidence_id": str(evidence_id),
+            },
+            suppress_exception_details=True,
+        ):
+            _require_incident(db, incident_id)
 
-    # Lock in the same order as the worker (job, then evidence). Claiming takes
-    # the job lock first and updates the evidence status afterwards; using the
-    # same order here prevents a claim/delete deadlock.
-    evidence = db.scalar(
-        select(EvidenceSource).where(
-            EvidenceSource.id == evidence_id,
-            EvidenceSource.incident_id == incident_id,
-        )
-    )
-    if evidence is None:
-        raise _evidence_not_found()
+            # Lock in the same order as the worker (job, then evidence). Claiming takes
+            # the job lock first and updates the evidence status afterwards; using the
+            # same order here prevents a claim/delete deadlock.
+            evidence = db.scalar(
+                select(EvidenceSource).where(
+                    EvidenceSource.id == evidence_id,
+                    EvidenceSource.incident_id == incident_id,
+                )
+            )
+            if evidence is None:
+                raise _evidence_not_found()
 
-    job_statement = select(EvidenceJob).where(EvidenceJob.evidence_id == evidence.id)
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        job_statement = job_statement.with_for_update()
-    job = db.scalar(job_statement)
-    if job is not None and job.status in ACTIVE_STATUSES:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Evidence is being processed. Try again when it completes.",
-        )
+            job_statement = select(EvidenceJob).where(EvidenceJob.evidence_id == evidence.id)
+            if db.bind is not None and db.bind.dialect.name == "postgresql":
+                job_statement = job_statement.with_for_update()
+            job = db.scalar(job_statement)
+            if job is not None and job.status in ACTIVE_STATUSES:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Evidence is being processed. Try again when it completes.",
+                )
 
-    evidence_statement = select(EvidenceSource).where(
-        EvidenceSource.id == evidence_id,
-        EvidenceSource.incident_id == incident_id,
-    )
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        evidence_statement = evidence_statement.with_for_update()
-    locked = db.scalar(evidence_statement)
-    if locked is None:
-        db.rollback()
-        raise _evidence_not_found()
+            evidence_statement = select(EvidenceSource).where(
+                EvidenceSource.id == evidence_id,
+                EvidenceSource.incident_id == incident_id,
+            )
+            if db.bind is not None and db.bind.dialect.name == "postgresql":
+                evidence_statement = evidence_statement.with_for_update()
+            locked = db.scalar(evidence_statement)
+            if locked is None:
+                db.rollback()
+                raise _evidence_not_found()
 
-    db.delete(locked)  # DB-level ON DELETE CASCADE removes job + parsed rows
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+            db.delete(locked)  # DB-level ON DELETE CASCADE removes job + parsed rows
+            db.commit()
+            logger.info(
+                "evidence deleted",
+                extra={
+                    "event": "evidence_deleted",
+                    "incident_id": str(incident_id),
+                    "evidence_id": str(evidence_id),
+                    "outcome": "success",
+                },
+            )
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
@@ -290,33 +348,60 @@ def delete_evidence(
     status_code=status.HTTP_202_ACCEPTED,
 )
 def retry_evidence(
-    incident_id: UUID, evidence_id: UUID, db: Session = Depends(get_db)
+    incident_id: UUID,
+    evidence_id: UUID,
+    request: Request,
+    db: Session = Depends(get_db),
 ) -> EvidenceRead:
     """Idempotently requeue failed evidence processing."""
-    _require_incident(db, incident_id)
-    evidence = db.scalar(
-        select(EvidenceSource).where(
-            EvidenceSource.id == evidence_id,
-            EvidenceSource.incident_id == incident_id,
-        )
-    )
-    if evidence is None:
-        raise _evidence_not_found()
-
-    existing = db.scalar(
-        select(EvidenceJob).where(EvidenceJob.evidence_id == evidence.id)
-    )
-    job = retry_job(db, evidence)
-    if job is None:
-        if existing is not None and existing.status == "parsed":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Evidence has already been processed.",
+    tracer = request.app.state.tracer
+    with bind_context(incident_id=str(incident_id), evidence_id=str(evidence_id)):
+        with tracer.operation(
+            name="retry_evidence",
+            inputs={
+                "request_method": "POST",
+                "request_path": f"/api/v1/incidents/{incident_id}/evidence/{evidence_id}/retry",
+                "incident_id": str(incident_id),
+                "evidence_id": str(evidence_id),
+            },
+            suppress_exception_details=True,
+        ):
+            _require_incident(db, incident_id)
+            evidence = db.scalar(
+                select(EvidenceSource).where(
+                    EvidenceSource.id == evidence_id,
+                    EvidenceSource.incident_id == incident_id,
+                )
             )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Evidence cannot be retried because its type is unknown.",
-        )
+            if evidence is None:
+                raise _evidence_not_found()
 
-    db.refresh(evidence)
-    return to_read(evidence, job)
+            existing = db.scalar(
+                select(EvidenceJob).where(EvidenceJob.evidence_id == evidence.id)
+            )
+            job = retry_job(db, evidence)
+            if job is None:
+                if existing is not None and existing.status == "parsed":
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Evidence has already been processed.",
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Evidence cannot be retried because its type is unknown.",
+                )
+
+            db.refresh(evidence)
+            with bind_context(job_id=str(job.id)):
+                logger.info(
+                    "evidence retry requested",
+                    extra={
+                        "event": "evidence_retry_requested",
+                        "incident_id": str(incident_id),
+                        "evidence_id": str(evidence_id),
+                        "job_id": str(job.id),
+                        "evidence_type": evidence.evidence_type,
+                        "outcome": "success",
+                    },
+                )
+            return to_read(evidence, job)
