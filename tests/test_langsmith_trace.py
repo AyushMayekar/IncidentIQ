@@ -43,7 +43,6 @@ def main():
         name="parse_evidence",
         inputs={"evidence_id": ev_id, "evidence_type": "pdf", "job_id": "job2"},
         metadata={"parser_name": "pdf", "parser_version": "1.0"},
-        suppress_exception_details=True
     ) as run:
         try:
             result = parse_evidence(ev_id)

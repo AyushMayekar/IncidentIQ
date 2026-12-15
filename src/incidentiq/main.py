@@ -10,6 +10,15 @@ from incidentiq.config import get_settings
 from incidentiq.observability.context import bind_context
 from incidentiq.observability.logging import setup_logging
 from incidentiq.observability.tracing import get_tracer
+from incidentiq.observability.task_names import (
+    TaskRoute,
+    UNKNOWN_TASK_NAME,
+    emit_task_event,
+    get_request_task,
+    _exception_status_code,
+    _failed_level,
+    _request_path,
+)
 
 logger = logging.getLogger("incidentiq.api")
 
@@ -50,6 +59,7 @@ app = FastAPI(
     version="0.1.0", 
     lifespan=lifespan,
     )
+app.router.route_class = TaskRoute
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,62 +78,98 @@ async def observability_middleware(
     request_id = str(uuid4())
     started = perf_counter()
 
-    request_path = request.url.path
     request_method = request.method
-
-    tracer = request.app.state.tracer
+    request_path = _request_path(request)
 
     with bind_context(request_id=request_id):
         try:
-            with tracer.operation(
-                name="http_request",
-                inputs={
-                    "request_method": request_method,
-                    "request_path": request_path,
-                },
-                suppress_exception_details=True,
-            ):
-                response = await call_next(request)
+            response = await call_next(request)
 
-        except Exception:
+        except Exception as exc:
             duration_ms = int(
                 (perf_counter() - started) * 1000
             )
 
-            logger.exception(
-                "HTTP request failed",
-                extra={
-                    "event": "http_request_failed",
-                    "request_method": request_method,
-                    "request_path": request_path,
-                    "status_code": 500,
-                    "duration_ms": duration_ms,
-                    "outcome": "failure",
-                },
+            task_name, route_path = get_request_task(request)
+            if not task_name:
+                task_name = UNKNOWN_TASK_NAME
+            if not route_path:
+                route_path = request_path
+
+            status_code = _exception_status_code(exc)
+
+            emit_task_event(
+                request,
+                event=f"{task_name}.failed",
+                message=f"{task_name} failed",
+                level=_failed_level(status_code),
+                request_method=request_method,
+                request_path=route_path,
+                status_code=status_code,
+                duration_ms=duration_ms,
+                outcome="failure",
+                error_type=type(exc).__name__,
+                exc_info=exc,
             )
             raise
 
-        response.headers["X-Request-ID"] = request_id
+        task_name, route_path = get_request_task(request)
+        if not task_name:
+            task_name = UNKNOWN_TASK_NAME
+        if not route_path:
+            route_path = request_path
+
+        try:
+            response.headers["X-Request-ID"] = request_id
+        except Exception:
+            pass
 
         duration_ms = int(
             (perf_counter() - started) * 1000
         )
 
-        logger.info(
-            "HTTP request completed",
-            extra={
-                "event": "http_request_completed",
-                "request_method": request_method,
-                "request_path": request_path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-                "outcome": (
-                    "success"
-                    if response.status_code < 400
-                    else "failure"
-                ),
-            },
-        )
+        try:
+            status_code = int(response.status_code)
+        except Exception:
+            status_code = None
+
+        common_fields = {
+            "request_method": request_method,
+            "request_path": route_path,
+            "duration_ms": duration_ms,
+        }
+        if status_code is not None:
+            common_fields["status_code"] = status_code
+
+        if status_code is not None and status_code >= 400:
+            emit_task_event(
+                request,
+                event=f"{task_name}.failed",
+                message=f"{task_name} failed",
+                level=_failed_level(status_code),
+                outcome="failure",
+                **common_fields,
+            )
+
+        elif status_code is None:
+            emit_task_event(
+                request,
+                event=f"{task_name}.failed",
+                message=f"{task_name} failed",
+                level=logging.ERROR,
+                outcome="failure",
+                **common_fields,
+            )
+
+        else:
+            emit_task_event(
+                request,
+                event=f"{task_name}.completed",
+                message=f"{task_name} completed",
+                level=logging.INFO,
+                outcome="success",
+                **common_fields,
+            )
 
         return response
 

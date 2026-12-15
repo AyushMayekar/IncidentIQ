@@ -25,7 +25,7 @@ from incidentiq.observability.context import (
     bind_context,
     submit_with_context,
 )
-from incidentiq.observability.logging import setup_logging
+from incidentiq.observability.logging import log_event, setup_logging
 from incidentiq.observability.tracing import LangSmithTracer
 from incidentiq.config import Settings, get_settings
 from incidentiq.database import SessionLocal
@@ -57,7 +57,8 @@ def _process(job_id: UUID, settings: Settings, tracer: LangSmithTracer) -> None:
         ):
             try:
                 with tracer.operation(
-                    name="process_evidence_job",
+                    name="evidence.job.process",
+                    root=True,
                     inputs={
                         "job_id": str(job.id),
                         "incident_id": str(job.incident_id),
@@ -76,37 +77,60 @@ def _process(job_id: UUID, settings: Settings, tracer: LangSmithTracer) -> None:
                         tracer=tracer, 
                         propagate_errors=True,
                         )
-            except Exception:  # noqa: BLE001 - the service records safe failures
+            except Exception as exc: 
                 db.rollback()
                 logger.exception(
-                                    "worker job crashed",
-                                    extra={
-                                        "event": "worker_job_crashed",
-                                        "job_id": str(job_id),
-                                        "incident_id": str(job.incident_id),
-                                        "evidence_id": str(job.evidence_id),
-                                        "attempt": job.attempts,
-                                        "outcome": "failure",
-                                    },
-                                )
+                    "Evidence worker job crashed",
+                    extra={
+                        "event": "worker.job.crashed",
+                        "job_id": str(job_id),
+                        "incident_id": str(job.incident_id),
+                        "evidence_id": str(job.evidence_id),
+                        "attempt": job.attempts,
+                        "error_type": type(exc).__name__,
+                        "outcome": "failure",
+                    },
+                )
 
 def _install_signal_handlers(stop: threading.Event) -> None:
     def handler(signum: int, _frame: object) -> None:
-        logger.info(
-            "shutdown requested",
-            extra={
-                "event": "worker_shutdown_requested",
-                "outcome": "in_progress",
-            },
+        log_event(
+            logger,
+            event="worker.shutdown.requested",
+            message="Worker shutdown requested",
+            level=logging.INFO,
+            outcome="in_progress",
         )
         stop.set()
 
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
 
+def _report_lease_lost(
+    stop: threading.Event,
+    reported: threading.Event,
+    lock: threading.Lock,
+) -> None:
+    with lock:
+        if not reported.is_set():
+            reported.set()
+
+            log_event(
+                logger,
+                event="worker.lease.lost",
+                message="Worker lost its database lease",
+                level=logging.ERROR,
+                outcome="failure",
+            )
+
+    stop.set()
 
 def _start_lease_heartbeat(
-    owner: str, settings: Settings, stop: threading.Event
+    owner: str,
+    settings: Settings,
+    stop: threading.Event,
+    lease_lost_reported: threading.Event,
+    lease_lost_lock: threading.Lock,
 ) -> threading.Thread:
     """Renew the lease while a long batch is running.
 
@@ -119,16 +143,12 @@ def _start_lease_heartbeat(
         while not stop.wait(max(1, settings.worker_lease_renew_seconds)):
             with SessionLocal() as db:
                 if not renew_lease(db, owner, settings):
-                    logger.error(
-                        "lost the worker lease; stopping",
-                        extra={
-                            "event": "worker_lease_lost",
-                            "outcome": "failure",
-                        },
+                    _report_lease_lost(
+                        stop,
+                        lease_lost_reported,
+                        lease_lost_lock,
                     )
-                    stop.set()
                     return
-
     thread = threading.Thread(
         target=beat, name="worker-lease-heartbeat", daemon=True
     )
@@ -150,28 +170,38 @@ def main() -> int:
 
     owner = f"{socket.gethostname()}:{os.getpid()}"
 
-    logger.info(
-        "starting IncidentIQ worker",
-        extra={
-            "event": "worker_started",
-            "outcome": "success",
-        },
+    log_event(
+        logger,
+        event="worker.started",
+        message="IncidentIQ worker started",
+        level=logging.INFO,
+        outcome="success",
     )
 
     with SessionLocal() as db:
         if not acquire_lease(db, owner, settings):
-            logger.error(
-                "another worker already holds the lease; exiting",
-                extra={
-                    "event": "worker_lease_unavailable",
-                    "outcome": "failure",
-                },
+            log_event(
+                logger,
+                event="worker.lease.unavailable",
+                message="Another worker already holds the lease",
+                level=logging.ERROR,
+                outcome="failure",
             )
             return 1
 
     stop = threading.Event()
+    lease_lost_reported = threading.Event()
+    lease_lost_lock = threading.Lock()
+
     _install_signal_handlers(stop)
-    _start_lease_heartbeat(owner, settings, stop)
+
+    _start_lease_heartbeat(
+        owner,
+        settings,
+        stop,
+        lease_lost_reported,
+        lease_lost_lock,
+    )
 
     executor: ThreadPoolExecutor | None = None
     if settings.parser_executor == "thread":
@@ -184,22 +214,21 @@ def main() -> int:
         while not stop.is_set():
             with SessionLocal() as db:
                 if not renew_lease(db, owner, settings):
-                    logger.error(
-                        "lost the worker lease; exiting",
-                        extra={
-                            "event": "worker_lease_lost",
-                            "outcome": "failure",
-                        },
+                    _report_lease_lost(
+                        stop,
+                        lease_lost_reported,
+                        lease_lost_lock,
                     )
                     return 1
                 recovered = recover_stale_jobs(db, settings)
                 if recovered:
-                    logger.warning(
-                        "stale jobs recovered",
-                        extra={
-                            "event": "stale_jobs_recovered",
-                            "outcome": "success",
-                        },
+                    log_event(
+                        logger,
+                        event="worker.jobs.recovered",
+                        message="Stale evidence jobs recovered",
+                        recovered_count=len(recovered),
+                        level=logging.INFO,
+                        outcome="success",
                     )
                 job_ids = claim_jobs(db, settings)
 
@@ -233,13 +262,13 @@ def main() -> int:
             executor.shutdown(wait=True)
         with SessionLocal() as db:
             release_lease(db, owner)
-            logger.info(
-            "worker stopped",
-            extra={
-                "event": "worker_stopped",
-                "outcome": "success",
-            },
-        )
+            log_event(
+                logger,
+                event="worker.stopped",
+                message="IncidentIQ worker stopped",
+                level=logging.INFO,
+                outcome="success",
+            )
         if tracer.client is not None:
             tracer.client.flush()
 
