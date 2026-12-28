@@ -58,6 +58,9 @@ def uid(value: str | UUID) -> UUID:
     return value if isinstance(value, UUID) else UUID(value)
 
 
+WORKER_ID = "test-worker:1"
+
+
 def job_for(db: Session, evidence_id: str | UUID) -> EvidenceJob | None:
     return db.scalar(
         select(EvidenceJob).where(EvidenceJob.evidence_id == uid(evidence_id))
@@ -65,9 +68,9 @@ def job_for(db: Session, evidence_id: str | UUID) -> EvidenceJob | None:
 
 
 def process_next(db: Session) -> None:
-    claimed = claim_jobs(db, limit=1)
+    claimed = claim_jobs(db, WORKER_ID, limit=1)
     assert claimed, "expected a claimable job"
-    run_job(db, claimed[0])
+    run_job(db, claimed[0], worker_id=WORKER_ID)
 
 
 def test_upload_creates_a_queued_job_atomically(client: TestClient, db_session: Session) -> None:
@@ -141,7 +144,7 @@ def test_processing_failure_is_isolated_and_retry_is_idempotent(
     job.evidence_type = "not_a_real_type"
     db_session.commit()
 
-    claimed = claim_jobs(db_session, limit=1)
+    claimed = claim_jobs(db_session, "test-worker", limit=1)
     assert claimed
     run_job(db_session, claimed[0])
 
@@ -318,7 +321,7 @@ def test_global_and_per_type_limits(client: TestClient, db_session: Session) -> 
         evidence_type="metrics",
     )
 
-    claimed = claim_jobs(db_session, settings=settings, limit=10)
+    claimed = claim_jobs(db_session, "test-worker", settings=settings, limit=10)
     # One application_log (per-type limit) and one metrics (different type),
     # below the global cap of three.
     assert len(claimed) == 2
@@ -332,7 +335,7 @@ def test_global_and_per_type_limits(client: TestClient, db_session: Session) -> 
         job = db_session.get(EvidenceJob, job_id)
         job.status = "parsed"
     db_session.commit()
-    again = claim_jobs(db_session, settings=settings, limit=10)
+    again = claim_jobs(db_session, "test-worker", settings=settings, limit=10)
     assert len(again) == 1
     assert db_session.get(EvidenceJob, again[0]).evidence_type == "application_log"
 
@@ -398,7 +401,7 @@ def test_delete_is_refused_while_evidence_is_processing(
 ) -> None:
     incident_id = make_incident(client)
     body = upload(client, incident_id)
-    claimed = claim_jobs(db_session, limit=1)
+    claimed = claim_jobs(db_session, "test-worker", limit=1)
     assert claimed
 
     response = client.delete(

@@ -9,21 +9,21 @@ from incidentiq.services.evidence_processing import (
     run_job,
 )
 from incidentiq.services.worker_lease import (
-    acquire_lease,
-    release_lease,
-    renew_lease,
+    claim_mutex,
+    heartbeat_job,
+    validate_job_ownership,
 )
 
 __all__ = [
     "ACTIVE_STATUSES",
     "PROCESSING_STATUSES",
     "TERMINAL_STATUSES",
-    "acquire_lease",
     "claim_jobs",
+    "claim_mutex",
     "enqueue_job",
+    "heartbeat_job",
     "recover_stale_jobs",
-    "release_lease",
-    "renew_lease",
     "retry_job",
     "run_job",
+    "validate_job_ownership",
 ]

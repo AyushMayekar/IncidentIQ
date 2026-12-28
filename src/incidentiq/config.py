@@ -20,19 +20,11 @@ class Settings(BaseSettings):
     worker_stale_after_seconds: int = 300
     worker_max_attempts: int = 3
     worker_heartbeat_seconds: int = 15
-    worker_batch_size: int = 10
-
-    # --- single-worker lease -------------------------------------------------
-    worker_lease_seconds: int = 60
-    worker_lease_renew_seconds: int = 20
 
     # --- parsing performance -------------------------------------------------
-    # "thread" overlaps database round-trips with parsing. Parsing is CPU-bound
-    # Python, so threads do not provide true CPU parallelism (the GIL serialises
-    # bytecode). The benchmark showed no gain on the reference workload, so the
-    # shipped default is "inline"; "thread" remains configurable.
-    parser_executor: str = "inline"
-    parser_threads: int = 3
+    # Parsing is CPU-bound Python (the GIL serialises bytecode), so documents are
+    # parsed inline inside their own worker process. Each worker process owns
+    # exactly one document at a time; there is no thread pool for documents.
     parser_batch_size: int = 500
     parser_skip_unchanged: bool = True
     parser_max_records: int = 200_000

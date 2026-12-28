@@ -4,10 +4,26 @@ Run with::
 
     uv run python -m incidentiq.worker
 
-Only ONE worker process is supported. The database-backed lease makes a second
-process exit instead of competing, so the global (3) and per-type (1) limits
-are effective for the whole deployment. Scaling out horizontally would require
-moving those limits into cross-process database locks first.
+Each instance of this command is an independent operating-system process that
+owns at most one document at a time. The deployment launches three instances,
+processing three documents concurrently.
+
+A worker repeatedly:
+
+1. claims a single eligible job from the shared database queue
+   (:func:`incidentiq.services.claim_jobs`);
+2. processes it through the sequential pipeline
+   extraction -> parsing -> normalization -> chunking -> completion
+   (:func:`incidentiq.services.run_job`);
+3. claims the next job, until shutdown is requested.
+
+Job claiming is atomic and database-backed, so the global limit (3 active
+documents) and per-type limit (1) are enforced across processes. A heartbeat
+thread keeps the active job's lease alive while long-running stages execute; it
+is used exclusively for lease maintenance and never processes documents.
+
+The worker id is ``hostname:pid`` so logs and traces identify exactly which
+process handled which document.
 """
 
 from __future__ import annotations
@@ -18,79 +34,22 @@ import signal
 import socket
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
-from incidentiq.observability.context import (
-    bind_context,
-    submit_with_context,
-)
+from incidentiq.observability.context import bind_context
 from incidentiq.observability.logging import log_event, setup_logging
 from incidentiq.observability.tracing import LangSmithTracer
 from incidentiq.config import Settings, get_settings
 from incidentiq.database import SessionLocal
 from incidentiq.models import EvidenceJob
-from incidentiq.services import (
-    acquire_lease,
-    claim_jobs,
-    recover_stale_jobs,
-    release_lease,
-    renew_lease,
-    run_job,
-)
+from incidentiq.services import claim_jobs, recover_stale_jobs, run_job
 
 logger = logging.getLogger("incidentiq.worker")
 
 
-def _process(job_id: UUID, settings: Settings, tracer: LangSmithTracer) -> None:
-    """Each job gets its own session; one failure cannot poison the batch."""
-    with SessionLocal() as db:
-        job = db.get(EvidenceJob, job_id)
+def _worker_id() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
 
-        if job is None or job.status != "validating":
-            return
-
-        with bind_context(
-            job_id=str(job.id),
-            incident_id=str(job.incident_id),
-            evidence_id=str(job.evidence_id),
-        ):
-            try:
-                with tracer.operation(
-                    name="evidence.job.process",
-                    root=True,
-                    inputs={
-                        "job_id": str(job.id),
-                        "incident_id": str(job.incident_id),
-                        "evidence_id": str(job.evidence_id),
-                        "evidence_type": job.evidence_type,
-                    },
-                    metadata={
-                        "attempt": job.attempts,
-                        "evidence_type": job.evidence_type,
-                    },
-                ):
-                    run_job(
-                        db, 
-                        job_id, 
-                        settings, 
-                        tracer=tracer, 
-                        propagate_errors=True,
-                        )
-            except Exception as exc: 
-                db.rollback()
-                logger.exception(
-                    "Evidence worker job crashed",
-                    extra={
-                        "event": "worker.job.crashed",
-                        "job_id": str(job_id),
-                        "incident_id": str(job.incident_id),
-                        "evidence_id": str(job.evidence_id),
-                        "attempt": job.attempts,
-                        "error_type": type(exc).__name__,
-                        "outcome": "failure",
-                    },
-                )
 
 def _install_signal_handlers(stop: threading.Event) -> None:
     def handler(signum: int, _frame: object) -> None:
@@ -98,6 +57,8 @@ def _install_signal_handlers(stop: threading.Event) -> None:
             logger,
             event="worker.shutdown.requested",
             message="Worker shutdown requested",
+            worker_id=_worker_id(),
+            pid=os.getpid(),
             level=logging.INFO,
             outcome="in_progress",
         )
@@ -106,54 +67,64 @@ def _install_signal_handlers(stop: threading.Event) -> None:
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
 
-def _report_lease_lost(
-    stop: threading.Event,
-    reported: threading.Event,
-    lock: threading.Lock,
-) -> None:
-    with lock:
-        if not reported.is_set():
-            reported.set()
 
+def _process_job(
+    job_id: UUID, worker_id: str, settings: Settings, tracer: LangSmithTracer
+) -> None:
+    """Process one claimed job in this worker process.
+
+    Opens its own session, validates ownership, runs the sequential pipeline
+    with a heartbeat thread for lease maintenance, then releases the session.
+    """
+    with SessionLocal() as db:
+        job = db.get(EvidenceJob, job_id)
+        if job is None or job.status != "validating":
+            return
+        if job.worker_id != worker_id:
+            # Another process reclaimed this job before this worker started it.
             log_event(
                 logger,
-                event="worker.lease.lost",
-                message="Worker lost its database lease",
-                level=logging.ERROR,
+                event="evidence.job.lost_ownership",
+                message="Job no longer owned by this worker; skipping",
+                worker_id=worker_id,
+                job_id=str(job_id),
+                level=logging.WARNING,
                 outcome="failure",
             )
+            return
 
-    stop.set()
-
-def _start_lease_heartbeat(
-    owner: str,
-    settings: Settings,
-    stop: threading.Event,
-    lease_lost_reported: threading.Event,
-    lease_lost_lock: threading.Lock,
-) -> threading.Thread:
-    """Renew the lease while a long batch is running.
-
-    Without this, a slow batch could outlive ``worker_lease_seconds`` and let a
-    second process start. The heartbeat uses its own session and stops with the
-    main loop's event.
-    """
-
-    def beat() -> None:
-        while not stop.wait(max(1, settings.worker_lease_renew_seconds)):
-            with SessionLocal() as db:
-                if not renew_lease(db, owner, settings):
-                    _report_lease_lost(
-                        stop,
-                        lease_lost_reported,
-                        lease_lost_lock,
-                    )
-                    return
-    thread = threading.Thread(
-        target=beat, name="worker-lease-heartbeat", daemon=True
-    )
-    thread.start()
-    return thread
+        with bind_context(
+            job_id=str(job.id),
+            incident_id=str(job.incident_id),
+            evidence_id=str(job.evidence_id),
+        ):
+            try:
+                run_job(
+                    db,
+                    job_id,
+                    settings,
+                    tracer=tracer,
+                    worker_id=worker_id,
+                    propagate_errors=True,
+                )
+            except Exception as exc:
+                db.rollback()
+                logger.exception(
+                    "Evidence worker job crashed",
+                    extra={
+                        "event": "worker.job.crashed",
+                        "worker_id": worker_id,
+                        "pid": os.getpid(),
+                        "job_id": str(job_id),
+                        "incident_id": str(job.incident_id)
+                        if job
+                        else None,
+                        "evidence_id": str(job.evidence_id) if job else None,
+                        "attempt": job.attempts if job else None,
+                        "error_type": type(exc).__name__,
+                        "outcome": "failure",
+                    },
+                )
 
 
 def main() -> int:
@@ -164,108 +135,55 @@ def main() -> int:
         level=settings.log_level,
         max_bytes=settings.log_max_bytes,
         backup_count=settings.log_backup_count,
+        log_file=f"worker-{os.getpid()}.jsonl",
     )
 
     tracer = LangSmithTracer(settings)
-
-    owner = f"{socket.gethostname()}:{os.getpid()}"
+    worker_id = _worker_id()
 
     log_event(
         logger,
         event="worker.started",
         message="IncidentIQ worker started",
+        worker_id=worker_id,
+        pid=os.getpid(),
         level=logging.INFO,
         outcome="success",
     )
 
-    with SessionLocal() as db:
-        if not acquire_lease(db, owner, settings):
-            log_event(
-                logger,
-                event="worker.lease.unavailable",
-                message="Another worker already holds the lease",
-                level=logging.ERROR,
-                outcome="failure",
-            )
-            return 1
-
     stop = threading.Event()
-    lease_lost_reported = threading.Event()
-    lease_lost_lock = threading.Lock()
-
     _install_signal_handlers(stop)
-
-    _start_lease_heartbeat(
-        owner,
-        settings,
-        stop,
-        lease_lost_reported,
-        lease_lost_lock,
-    )
-
-    executor: ThreadPoolExecutor | None = None
-    if settings.parser_executor == "thread":
-        executor = ThreadPoolExecutor(
-            max_workers=max(1, settings.parser_threads),
-            thread_name_prefix="evidence-parser",
-        )
 
     try:
         while not stop.is_set():
             with SessionLocal() as db:
-                if not renew_lease(db, owner, settings):
-                    _report_lease_lost(
-                        stop,
-                        lease_lost_reported,
-                        lease_lost_lock,
-                    )
-                    return 1
                 recovered = recover_stale_jobs(db, settings)
                 if recovered:
                     log_event(
                         logger,
                         event="worker.jobs.recovered",
                         message="Stale evidence jobs recovered",
+                        worker_id=worker_id,
+                        pid=os.getpid(),
                         recovered_count=len(recovered),
                         level=logging.INFO,
                         outcome="success",
                     )
-                job_ids = claim_jobs(db, settings)
+                job_ids = claim_jobs(db, worker_id, settings, limit=1)
 
             if not job_ids:
                 stop.wait(settings.worker_poll_interval_seconds)
                 continue
 
-            if executor is not None:
-                futures = []
-
-                for job_id in job_ids:
-                    # Carry the job ID into the worker thread.
-                    with bind_context(job_id=str(job_id)):
-                        future = submit_with_context(
-                            executor,
-                            _process,
-                            job_id,
-                            settings,
-                            tracer,
-                        )
-                        futures.append(future)
-
-                for future in futures:
-                    future.result()
-
-            else:
-                for job_id in job_ids:
-                    _process(job_id, settings, tracer)
+            _process_job(job_ids[0], worker_id, settings, tracer)
     finally:
-        if executor is not None:
-            executor.shutdown(wait=True)
         with SessionLocal() as db:
-            release_lease(db, owner)
             log_event(
                 logger,
                 event="worker.stopped",
                 message="IncidentIQ worker stopped",
+                worker_id=worker_id,
+                pid=os.getpid(),
                 level=logging.INFO,
                 outcome="success",
             )

@@ -48,7 +48,7 @@ export const PROCESSING_STATUS_LABELS: Record<string, string> = {
     extracting: 'Extracting text',
     parsing: 'Parsing evidence',
     normalizing: 'Preparing structured data',
-    parsed: 'Ready for chunking',
+    parsed: 'Document chunked',
     failed: 'Processing failed',
     not_required: 'Not required',
 }

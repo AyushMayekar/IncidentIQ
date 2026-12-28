@@ -66,6 +66,7 @@ SAFE_METADATA_FIELDS = frozenset(
         "evidence_type",
         "agent_id",
         "agent_environment",
+        "worker_id",
     }
 )
 

@@ -417,7 +417,7 @@ describe('EvidenceManager processing states', () => {
 
         const list = await screen.findByRole('list', { name: 'Evidence records' })
         expect(within(list).getByText('Waiting to process')).toBeTruthy()
-        expect(within(list).getByText('Ready for chunking')).toBeTruthy()
+        expect(within(list).getByText('Document chunked')).toBeTruthy()
         expect(within(list).getAllByText('Processing failed').length).toBeGreaterThan(0)
         expect(within(list).getByText('12 records · processed in 34 ms')).toBeTruthy()
         expect(
@@ -449,7 +449,7 @@ describe('EvidenceManager processing states', () => {
         renderManager('inc-1', 25)
 
         expect(await screen.findByText('Waiting to process')).toBeTruthy()
-        expect(await screen.findByText('Ready for chunking')).toBeTruthy()
+        expect(await screen.findByText('Document chunked')).toBeTruthy()
         const toast = await screen.findByTestId('toast-success')
         expect(toast).toHaveTextContent('Evidence ready')
         expect(toast).toHaveTextContent('checkout.log finished processing.')

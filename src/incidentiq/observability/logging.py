@@ -54,6 +54,8 @@ SAFE_EXTRA_FIELDS = frozenset(
         "stage",
         "skip_reason",
         "recovered_count",
+        "worker_id",
+        "pid",
     }
 )
 
@@ -265,12 +267,17 @@ def setup_logging(
     console: bool = True,
     include_exception_messages: bool = False,
     quiet_loggers: dict[str, int] | None = None,
+    log_file: str | None = None,
 ) -> None:
     """Configure console + rotating JSONL file logging.
 
     Safe to call repeatedly: handlers from a previous call are replaced,
     never duplicated. Use one service name per process because
     RotatingFileHandler is not safe for several processes sharing a file.
+
+    When ``log_file`` is given, all processes write to that per-process file
+    instead of ``{service}.jsonl`` so independent worker processes never share
+    a rotating file handler.
     """
     log_path = Path(log_dir)
     log_path.mkdir(parents=True, exist_ok=True)
@@ -293,9 +300,10 @@ def setup_logging(
     if console:
         handlers.append(logging.StreamHandler())
 
+    file_name = log_file or f"{service}.jsonl"
     handlers.append(
         RotatingFileHandler(
-            log_path / f"{service}.jsonl",
+            log_path / file_name,
             maxBytes=max_bytes,
             backupCount=backup_count,
             encoding="utf-8",

@@ -93,7 +93,7 @@ class EvidenceJob(Base):
         CheckConstraint(
             "status IN ("
             "'queued', 'validating', 'extracting', 'parsing', "
-            "'normalizing', 'parsed', 'failed'"
+            "'normalizing', 'chunking', 'parsed', 'failed'"
             ")",
             name="ck_evidence_jobs_status",
         ),
@@ -128,6 +128,10 @@ class EvidenceJob(Base):
     completed_parser_version: Mapped[str | None] = mapped_column(String(50))
     records_parsed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     processing_duration_ms: Mapped[int | None] = mapped_column(Integer)
+    # Id of the worker process (hostname:pid) that currently owns this job.
+    # Used to validate ownership before persisting results and to detect stale
+    # workers that have stopped heartbeating.
+    worker_id: Mapped[str | None] = mapped_column(String(100))
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -189,16 +193,23 @@ class ParsedEvidenceRecord(Base):
 
 
 class WorkerLease(Base):
-    """Singleton lease that enforces one worker process per database.
+    """Claiming mutex used to serialise job claiming across worker processes.
 
-    Deliberately a table rather than a PostgreSQL advisory lock so the same
-    guard is exercised by the SQLite test suite.
+    The single row (id = 1) is locked with ``SELECT ... FOR UPDATE`` while a
+    worker checks the global / per-type capacity and claims a job. Because
+    claiming is a short transaction, serialising on this row is cheap and
+    guarantees the concurrency limits are never exceeded, even when several
+    worker processes claim simultaneously.
+
+    This replaced the old singleton worker lease that allowed only one worker
+    process per database.
     """
 
     __tablename__ = "worker_lease"
     __table_args__ = (CheckConstraint("id = 1", name="ck_worker_lease_singleton"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    # hostname:pid of the worker that last claimed a job (diagnostic only).
     owner: Mapped[str | None] = mapped_column(String(100))
     acquired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

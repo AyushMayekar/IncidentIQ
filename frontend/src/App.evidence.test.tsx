@@ -87,7 +87,7 @@ describe('App evidence integration', () => {
 
         await user.click(screen.getByRole('tab', { name: 'Evidence' }))
         expect(await screen.findByText('first-only.log')).toBeTruthy()
-        expect(await screen.findByText('Ready for chunking')).toBeTruthy()
+        expect(await screen.findByText('Document chunked')).toBeTruthy()
         expect(screen.getByText('2 records · processed in 12 ms')).toBeTruthy()
 
         await user.click(screen.getByRole('button', { name: '← Back to incidents' }))

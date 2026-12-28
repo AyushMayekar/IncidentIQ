@@ -302,15 +302,10 @@
 .profile__avatar {
   width: 36px;
   height: 36px;
-  display: grid;
-  place-items: center;
+  object-fit: contain;
   border-radius: var(--r-md);
-  background: linear-gradient(140deg, var(--cy-800), var(--wb-800));
   border: 1px solid var(--line);
-  color: var(--cy-200);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  font-weight: 700;
+  box-shadow: 0 0 12px rgba(207, 9, 246, 0.25);
 }
 .profile b {
   display: block;
@@ -834,7 +829,12 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-top: var(--sp-2);
+
+  padding: var(--sp-2) var(--sp-6);
+  margin-bottom: var(--sp-4);
+
+  transform: translateY(-8px);
+
   font-family: var(--font-mono);
   font-size: 10px;
   text-transform: uppercase;

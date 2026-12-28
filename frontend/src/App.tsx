@@ -68,7 +68,13 @@ function Shell() {
         </div>
 
         <div className="profile">
-          <span className="profile__avatar">IQ</span>
+          <img
+            className="profile__avatar"
+            src={logoUrl}
+            alt="IncidentIQ logo"
+            width={36}
+            height={36}
+          />
           <div>
             <b>Incident response</b>
             <small>Operator console</small>
